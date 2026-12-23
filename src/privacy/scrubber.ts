@@ -29,6 +29,7 @@ export class Scrubber {
   readonly #vault = new Map<string, Redaction>();
   readonly #custom: readonly { readonly pattern: RegExp; readonly replacement?: string }[];
   #pending = '';
+  #restorePending = '';
   readonly #session: string;
   constructor(
     session: string = createSessionId(),
@@ -76,6 +77,32 @@ export class Scrubber {
   restore(input: string): string {
     let out = input;
     for (const entry of this.#vault.values()) out = out.split(entry.token).join(entry.value);
+    return out;
+  }
+  restoreChunk(chunk: string): string {
+    if (!chunk && !this.#restorePending) return '';
+    const combined = this.#restorePending + chunk;
+    const prefix = '[AEGIS_';
+    let holdFrom = -1;
+    const lastBracket = combined.lastIndexOf('[');
+    if (lastBracket >= 0) {
+      const tail = combined.slice(lastBracket);
+      if (tail.length < prefix.length && prefix.startsWith(tail)) {
+        holdFrom = lastBracket;
+      } else if (tail.startsWith(prefix) && !tail.includes(']') && tail.length < 64) {
+        holdFrom = lastBracket;
+      }
+    }
+    if (holdFrom >= 0) {
+      this.#restorePending = combined.slice(holdFrom);
+      return this.restore(combined.slice(0, holdFrom));
+    }
+    this.#restorePending = '';
+    return this.restore(combined);
+  }
+  flushRestore(): string {
+    const out = this.restore(this.#restorePending);
+    this.#restorePending = '';
     return out;
   }
   push(chunk: string): string {

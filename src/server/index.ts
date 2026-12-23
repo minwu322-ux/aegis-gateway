@@ -1,6 +1,10 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { Scrubber, type CustomRedactionRule } from '../privacy/scrubber.js';
+import {
+  Scrubber,
+  type CustomRedactionRule,
+  type SensitiveKind,
+} from '../privacy/scrubber.js';
 import { PassiveBalancer } from '../router/balancer.js';
 import {
   fromProtocol,
@@ -9,7 +13,14 @@ import {
   translateSseStream,
   type Protocol,
 } from '../adapters/protocol.js';
-import { Ledger } from '../ledger/ledger.js';
+import {
+  Ledger,
+  estimateCostUsd,
+  extractSseUsage,
+  extractUsage,
+  type UsageMetrics,
+} from '../ledger/ledger.js';
+
 export interface GatewayConfig {
   readonly routes: readonly {
     readonly id: string;
@@ -21,21 +32,60 @@ export interface GatewayConfig {
   readonly budgetUsd?: number;
   readonly redactionRules?: readonly CustomRedactionRule[];
 }
+
+export interface AuditEvent {
+  readonly at: string;
+  readonly route: string;
+  readonly count: number;
+  readonly kinds: readonly SensitiveKind[];
+}
+
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
+
 async function body(req: IncomingMessage): Promise<unknown> {
   let raw = '';
   for await (const chunk of req) raw += chunk.toString();
   return raw ? (JSON.parse(raw) as unknown) : {};
 }
+
 export function createGateway(config: GatewayConfig) {
   const balancer = new PassiveBalancer(config.routes.map((r) => r.id));
   const ledger = new Ledger({
     path: config.ledgerPath,
     ...(config.budgetUsd === undefined ? {} : { budgetUsd: config.budgetUsd }),
   });
+  let totalRedactions = 0;
+  const byKind: Record<SensitiveKind, number> = {
+    email: 0,
+    ipv4: 0,
+    path: 0,
+    secret: 0,
+    jwt: 0,
+    phone: 0,
+    custom: 0,
+  };
+  const recentEvents: AuditEvent[] = [];
+  const recordAudit = (route: string, scrubber: Scrubber): void => {
+    const items = scrubber.redactions;
+    if (items.length === 0) return;
+    totalRedactions += items.length;
+    const kinds = new Set<SensitiveKind>();
+    for (const item of items) {
+      byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
+      kinds.add(item.kind);
+    }
+    recentEvents.push({
+      at: new Date().toISOString(),
+      route,
+      count: items.length,
+      kinds: [...kinds],
+    });
+    if (recentEvents.length > 50) recentEvents.splice(0, recentEvents.length - 50);
+  };
+
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
@@ -46,7 +96,12 @@ export function createGateway(config: GatewayConfig) {
       if (req.method === 'GET' && url.pathname === '/api/ledger')
         return json(res, 200, { entries: ledger.list(), totalUsd: ledger.totalUsd() });
       if (req.method === 'GET' && url.pathname === '/api/audit')
-        return json(res, 200, { redactions: 0, mode: 'local' });
+        return json(res, 200, {
+          redactions: totalRedactions,
+          byKind: { ...byKind },
+          events: [...recentEvents],
+          mode: 'local',
+        });
       if (req.method === 'GET' && url.pathname === '/api/export') {
         const format = url.searchParams.get('format') ?? 'jsonl';
         if (format !== 'jsonl' && format !== 'csv')
@@ -76,6 +131,8 @@ export function createGateway(config: GatewayConfig) {
       const attempted: string[] = [];
       let last: Response | undefined;
       let selectedRoute = '';
+      let selectedProtocol: Protocol = source;
+      let selectedModel = canonical.model;
       while (attempted.length < config.routes.length) {
         const routeId = balancer.choose(attempted);
         if (!routeId) break;
@@ -99,48 +156,138 @@ export function createGateway(config: GatewayConfig) {
         balancer.report(route.id, upstream.status, Date.now() - start);
         last = upstream;
         selectedRoute = route.id;
+        selectedProtocol = route.protocol;
+        selectedModel = route.model ?? canonical.model;
         if (upstream.status !== 429 && upstream.status < 500) break;
       }
       if (!last) return json(res, 503, { error: 'no_routes_available' });
+      recordAudit(selectedRoute, scrubber);
       const contentType = last.headers.get('content-type') ?? 'application/json';
-      res.writeHead(last.status, { 'content-type': contentType });
+      let usage: UsageMetrics = {
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        reasoningTokens: 0,
+      };
       if (contentType.includes('text/event-stream')) {
-        res.write(
-          translateSseStream(
-            config.routes.find((item) => item.id === selectedRoute)!.protocol,
-            source,
-            await last.text(),
-          ),
-        );
-        res.end();
-      } else {
-        const result = await last.text();
-        let payload: unknown;
-        try {
-          payload = JSON.parse(result) as unknown;
-        } catch {
-          payload = result;
+        res.writeHead(last.status, {
+          'content-type': contentType,
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        const reader = last.body?.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let sseBuf = '';
+        const extractFrameDelta = (sseText: string): string => {
+          let out = '';
+          for (const line of sseText.split(/\r?\n/)) {
+            if (!line.startsWith('data:')) continue;
+            const raw = line.slice(5).trim();
+            if (!raw || raw === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(raw) as Record<string, unknown>;
+              const choices = Array.isArray(obj.choices)
+                ? (obj.choices as Record<string, unknown>[])
+                : [];
+              const d = choices[0]?.delta;
+              if (d && typeof d === 'object' && 'content' in d && typeof d.content === 'string') {
+                out += d.content;
+              } else if (
+                obj.delta &&
+                typeof obj.delta === 'object' &&
+                'text' in obj.delta &&
+                typeof obj.delta.text === 'string'
+              ) {
+                out += obj.delta.text;
+              } else if (typeof obj.delta === 'string') {
+                out += obj.delta;
+              }
+            } catch {
+              // ignore non-JSON SSE data
+            }
+          }
+          return out;
+        };
+        const formatSourceDelta = (content: string): string => {
+          const shaped =
+            source === 'openai-chat'
+              ? { choices: [{ index: 0, delta: { content }, finish_reason: null }] }
+              : source === 'anthropic'
+                ? { type: 'content_block_delta', delta: { type: 'text_delta', text: content } }
+                : { type: 'response.output_text.delta', delta: content };
+          return `data: ${JSON.stringify(shaped)}\n\n`;
+        };
+        const processFrame = (frame: string): void => {
+          if (!frame.trim()) return;
+          const partial = extractSseUsage(selectedProtocol, frame);
+          usage = {
+            inputTokens: partial.inputTokens ?? usage.inputTokens,
+            outputTokens: partial.outputTokens ?? usage.outputTokens,
+            cachedTokens: partial.cachedTokens ?? usage.cachedTokens,
+            reasoningTokens: partial.reasoningTokens ?? usage.reasoningTokens,
+          };
+          const translated = translateSseStream(selectedProtocol, source, frame + '\n\n');
+          if (!translated) return;
+          if (translated.includes('[DONE]') || translated.includes('message_stop') || translated.includes('response.completed')) {
+            const flushed = scrubber.flushRestore();
+            if (flushed) res.write(formatSourceDelta(flushed));
+            res.write(translated);
+            return;
+          }
+          const deltaText = extractFrameDelta(translated);
+          if (deltaText) {
+            const restored = scrubber.restoreChunk(deltaText);
+            if (restored) res.write(formatSourceDelta(restored));
+          } else {
+            res.write(translated);
+          }
+        };
+        if (reader) {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            sseBuf += decoder.decode(value, { stream: true });
+            const frames = sseBuf.split(/\r?\n\r?\n/);
+            sseBuf = frames.pop() ?? '';
+            for (const frame of frames) processFrame(frame);
+          }
+          sseBuf += decoder.decode();
+          if (sseBuf.trim()) processFrame(sseBuf);
+        } else {
+          const text = await last.text();
+          for (const frame of text.split(/\r?\n\r?\n/)) processFrame(frame);
         }
-        const translated =
-          typeof payload === 'object' && payload !== null
-            ? translateResponse(
-                config.routes.find((item) => item.id === selectedRoute)!.protocol,
-                source,
-                payload,
-              )
-            : payload;
-        res.end(scrubber.restore(scrubber.redact(JSON.stringify(translated))));
-      }
-      void ledger
-        .record({
+        const tail = scrubber.flushRestore();
+        if (tail) res.write(formatSourceDelta(tail));
+        await ledger.record({
           route: selectedRoute,
-          inputTokens: 0,
-          outputTokens: 0,
-          cachedTokens: 0,
-          reasoningTokens: 0,
-          usd: 0,
-        })
-        .catch(() => undefined);
+          ...usage,
+          usd: estimateCostUsd(selectedModel, usage),
+        });
+        res.end();
+        return;
+      }
+      const result = await last.text();
+      let payload: unknown;
+      try {
+        payload = JSON.parse(result) as unknown;
+      } catch {
+        payload = result;
+      }
+      if (typeof payload === 'object' && payload !== null) {
+        usage = extractUsage(selectedProtocol, payload);
+      }
+      const translated =
+        typeof payload === 'object' && payload !== null
+          ? translateResponse(selectedProtocol, source, payload)
+          : payload;
+      await ledger.record({
+        route: selectedRoute,
+        ...usage,
+        usd: estimateCostUsd(selectedModel, usage),
+      });
+      res.writeHead(last.status, { 'content-type': contentType });
+      res.end(scrubber.restore(JSON.stringify(translated)));
     } catch (error) {
       if (!res.headersSent)
         json(res, 400, { error: error instanceof Error ? error.message : 'request_failed' });
@@ -162,6 +309,7 @@ export function createGateway(config: GatewayConfig) {
     },
   };
 }
+
 export async function loadConfig(path: string): Promise<GatewayConfig> {
   const raw: unknown = JSON.parse(await readFile(path, 'utf8'));
   if (typeof raw !== 'object' || raw === null || !('routes' in raw) || !Array.isArray(raw.routes))

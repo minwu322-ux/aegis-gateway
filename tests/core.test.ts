@@ -208,3 +208,169 @@ describe('protocol translation', () => {
     expect(fromProtocol('openai-chat', null).messages).toEqual([]);
   });
 });
+
+describe('real audit, streaming SSE, and usage ledger integration', () => {
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    return address.port;
+  }
+
+  it('tracks real audit counts and non-zero token/USD usage for JSON requests', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-audit-'));
+    let seenUpstreamBody = '';
+    const provider = createServer(async (req, res) => {
+      for await (const chunk of req) seenUpstreamBody += chunk.toString();
+      const parsed = JSON.parse(seenUpstreamBody) as {
+        messages: { role: string; content: string }[];
+      };
+      const echoed = parsed.messages[0]?.content ?? '';
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model: 'gpt-4o',
+          choices: [{ message: { content: 'Got: ' + echoed } }],
+          usage: {
+            prompt_tokens: 1200,
+            completion_tokens: 300,
+            prompt_tokens_details: { cached_tokens: 400 },
+            completion_tokens_details: { reasoning_tokens: 100 },
+          },
+        }),
+      );
+    });
+    const providerPort = await listen(provider);
+    const gateway = createGateway({
+      routes: [{ id: 'primary', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing gateway address');
+      const base = 'http://127.0.0.1:' + addr.port;
+      const resp = await fetch(base + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o',
+          messages: [{ role: 'user', content: 'contact alice@example.com with sk-1234567890abcdef' }],
+        }),
+      });
+      expect(resp.status).toBe(200);
+      expect(seenUpstreamBody).not.toContain('alice@example.com');
+      expect(seenUpstreamBody).not.toContain('sk-1234567890abcdef');
+      const payload = (await resp.json()) as {
+        choices: { message: { content: string } }[];
+      };
+      expect(payload.choices[0]?.message.content).toContain('alice@example.com');
+      expect(payload.choices[0]?.message.content).toContain('sk-1234567890abcdef');
+      const audit = (await (await fetch(base + '/api/audit')).json()) as {
+        redactions: number;
+        byKind: Record<string, number>;
+        events: unknown[];
+      };
+      expect(audit.redactions).toBe(2);
+      expect(audit.byKind.email).toBe(1);
+      expect(audit.byKind.secret).toBe(1);
+      expect(audit.events.length).toBe(1);
+      expect(JSON.stringify(audit)).not.toContain('alice@example.com');
+      const ledgerResp = (await (await fetch(base + '/api/ledger')).json()) as {
+        entries: LedgerEntry[];
+        totalUsd: number;
+      };
+      expect(ledgerResp.entries).toHaveLength(1);
+      expect(ledgerResp.entries[0]?.inputTokens).toBe(1200);
+      expect(ledgerResp.entries[0]?.outputTokens).toBe(300);
+      expect(ledgerResp.entries[0]?.cachedTokens).toBe(400);
+      expect(ledgerResp.entries[0]?.reasoningTokens).toBe(100);
+      expect(ledgerResp.totalUsd).toBeGreaterThan(0);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) =>
+        provider.close((error) => (error ? reject(error) : resolve())),
+      );
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('streams SSE incrementally, restores tokens split across chunks, and records usage', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-sse-'));
+    const provider = createServer(async (req, res) => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk.toString();
+      const parsed = JSON.parse(raw) as { messages: { content: string }[] };
+      const tokenMatch = parsed.messages[0]?.content.match(/\[AEGIS_[^\]]+\]/);
+      const token = tokenMatch ? tokenMatch[0] : '';
+      const splitAt = Math.max(1, Math.floor(token.length / 2));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(
+        'data: ' +
+          JSON.stringify({ choices: [{ delta: { content: 'hi ' + token.slice(0, splitAt) } }] }) +
+          '\n\n',
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      res.write(
+        'data: ' +
+          JSON.stringify({ choices: [{ delta: { content: token.slice(splitAt) + '!' } }] }) +
+          '\n\n',
+      );
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            choices: [],
+            usage: { prompt_tokens: 500, completion_tokens: 100 },
+          }) +
+          '\n\n',
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const providerPort = await listen(provider);
+    const gateway = createGateway({
+      routes: [{ id: 'sse', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing gateway address');
+      const base = 'http://127.0.0.1:' + addr.port;
+      const resp = await fetch(base + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o',
+          stream: true,
+          messages: [{ role: 'user', content: 'bob@example.org' }],
+        }),
+      });
+      const sseText = await resp.text();
+      const restored = sseText
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:') && !line.includes('[DONE]'))
+        .map((line) => {
+          const obj = JSON.parse(line.slice(5).trim()) as {
+            choices?: { delta?: { content?: string } }[];
+          };
+          return obj.choices?.[0]?.delta?.content ?? '';
+        })
+        .join('');
+      expect(restored).toBe('hi bob@example.org!');
+      const ledgerResp = (await (await fetch(base + '/api/ledger')).json()) as {
+        entries: LedgerEntry[];
+        totalUsd: number;
+      };
+      expect(ledgerResp.entries[0]?.inputTokens).toBe(500);
+      expect(ledgerResp.entries[0]?.outputTokens).toBe(100);
+      expect(ledgerResp.totalUsd).toBeGreaterThan(0);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) =>
+        provider.close((error) => (error ? reject(error) : resolve())),
+      );
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
