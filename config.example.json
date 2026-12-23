@@ -1,0 +1,7 @@
+{
+  "routes": [
+    { "id": "local-model", "url": "http://127.0.0.1:11434/v1/chat/completions", "protocol": "openai-chat" }
+  ],
+  "ledgerPath": "./data/ledger.jsonl",
+  "budgetUsd": 10
+}
