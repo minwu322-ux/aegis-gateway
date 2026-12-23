@@ -374,3 +374,84 @@ describe('real audit, streaming SSE, and usage ledger integration', () => {
     }
   });
 });
+
+describe('gateway auth, rate limiting, and backoff retry', () => {
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    return address.port;
+  }
+
+  it('enforces Bearer API keys and per-client rate limiting', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-auth-'));
+    const provider = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    });
+    const port = await listen(provider);
+    const gateway = createGateway({
+      routes: [{ id: 'r1', url: 'http://127.0.0.1:' + port, protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+      apiKeys: ['secret-key-1'],
+      rateLimitPerMin: 2,
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing gateway address');
+      const url = 'http://127.0.0.1:' + addr.port + '/v1/chat/completions';
+      const body = JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] });
+      const unauth = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      expect(unauth.status).toBe(401);
+      const ok1 = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer secret-key-1' }, body });
+      expect(ok1.status).toBe(200);
+      const ok2 = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer secret-key-1' }, body });
+      expect(ok2.status).toBe(200);
+      const limited = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer secret-key-1' }, body });
+      expect(limited.status).toBe(429);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) => provider.close((e) => (e ? reject(e) : resolve())));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries transient 503 with exponential backoff before succeeding', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-retry-'));
+    let calls = 0;
+    const provider = createServer((_req, res) => {
+      calls++;
+      if (calls < 3) {
+        res.writeHead(503);
+        res.end('busy');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'recovered' } }] }));
+    });
+    const port = await listen(provider);
+    const gateway = createGateway({
+      routes: [{ id: 'r1', url: 'http://127.0.0.1:' + port, protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+      maxRetries: 2,
+      retryBaseMs: 5,
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing gateway address');
+      const resp = await fetch('http://127.0.0.1:' + addr.port + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }] }),
+      });
+      expect(resp.status).toBe(200);
+      expect(calls).toBe(3);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) => provider.close((e) => (e ? reject(e) : resolve())));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

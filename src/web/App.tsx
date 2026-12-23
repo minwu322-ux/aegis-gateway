@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, Download, Search, Shield, SunMoon, Waypoints } from 'lucide-react';
 import { Scrubber, type CustomRedactionRule } from '../privacy/scrubber.js';
 interface AuditRow {
@@ -7,6 +7,15 @@ interface AuditRow {
   readonly status: string;
   readonly detail: string;
 }
+interface LiveAudit {
+  readonly redactions: number;
+  readonly byKind: Record<string, number>;
+  readonly events: readonly { at: string; route: string; count: number; kinds: string[] }[];
+}
+interface LiveLedger {
+  readonly totalUsd: number;
+  readonly entries: readonly unknown[];
+}
 export function App(): React.JSX.Element {
   const [dark, setDark] = useState(true);
   const [input, setInput] = useState('Contact alex@example.test from /home/alex/private.txt');
@@ -14,6 +23,42 @@ export function App(): React.JSX.Element {
   const [filter, setFilter] = useState('all');
   const [pattern, setPattern] = useState('internal-[0-9]+');
   const [testText, setTestText] = useState('Reference internal-1234');
+  const [liveMode, setLiveMode] = useState(false);
+  const [liveAudit, setLiveAudit] = useState<LiveAudit | null>(null);
+  const [liveLedger, setLiveLedger] = useState<LiveLedger | null>(null);
+  const [liveRoutes, setLiveRoutes] = useState<number | null>(null);
+  useEffect(() => {
+    if (!liveMode) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const [a, l, r] = await Promise.all([
+          fetch('/api/audit'),
+          fetch('/api/ledger'),
+          fetch('/api/routes'),
+        ]);
+        if (cancelled || !a.ok || !l.ok || !r.ok) return;
+        const [aj, lj, rj] = (await Promise.all([a.json(), l.json(), r.json()])) as [
+          LiveAudit,
+          LiveLedger,
+          unknown[],
+        ];
+        if (!cancelled) {
+          setLiveAudit(aj);
+          setLiveLedger(lj);
+          setLiveRoutes(rj.length);
+        }
+      } catch {
+        // Offline/static preview mode
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [liveMode]);
   const rule: CustomRedactionRule[] = [{ pattern }];
   let scrubber: Scrubber;
   try {
@@ -22,14 +67,22 @@ export function App(): React.JSX.Element {
     scrubber = new Scrubber('demo');
   }
   const safe = scrubber.redact(input);
-  const auditRows: AuditRow[] = [
-    {
-      at: 'Local session',
-      route: 'privacy scrubber',
-      status: 'active',
-      detail: 'Rules applied before relay requests',
-    },
-  ];
+  const auditRows: AuditRow[] =
+    liveAudit && liveAudit.events.length > 0
+      ? liveAudit.events.map((ev) => ({
+          at: ev.at,
+          route: ev.route,
+          status: 'active',
+          detail: `Redacted ${ev.count} (${ev.kinds.join(', ')})`,
+        }))
+      : [
+          {
+            at: 'Local session',
+            route: 'privacy scrubber',
+            status: 'active',
+            detail: `${scrubber.redactions.length} rule match(es) applied before relay`,
+          },
+        ];
   const visibleRows = useMemo(
     () =>
       auditRows.filter(
@@ -58,9 +111,14 @@ export function App(): React.JSX.Element {
           </span>
         </div>
         <div className="top-actions">
-          <span className="live">
-            <i /> ZERO-PROBE ACTIVE
-          </span>
+          <button
+            className="live"
+            type="button"
+            onClick={() => setLiveMode((v) => !v)}
+            title="Poll local /api/audit, /api/ledger, /api/routes"
+          >
+            <i /> {liveMode ? 'LIVE POLLING ON' : 'CONNECT GATEWAY'}
+          </button>
           <button className="icon-button" aria-label="Toggle theme" onClick={() => setDark(!dark)}>
             <SunMoon size={18} />
           </button>
@@ -96,14 +154,23 @@ export function App(): React.JSX.Element {
             <Waypoints size={15} /> ROUTES
           </span>
           <strong>
-            Passive <small className="healthy">routing</small>
+            {liveRoutes !== null ? `${liveRoutes} routes` : 'Passive'}{' '}
+            <small className="healthy">routing</small>
           </strong>
-          <small>Observed latency and status</small>
+          <small>
+            {liveAudit
+              ? `${liveAudit.redactions} gateway redaction(s)`
+              : 'Observed latency and status'}
+          </small>
         </article>
         <article>
           <span className="stat-label">TODAY’S USAGE</span>
-          <strong className="tabular">$0.0000</strong>
-          <small>Budget alerts enabled</small>
+          <strong className="tabular">
+            ${(liveLedger?.totalUsd ?? 0).toFixed(4)}
+          </strong>
+          <small>
+            {liveLedger ? `${liveLedger.entries.length} ledger record(s)` : 'Budget alerts enabled'}
+          </small>
         </article>
       </section>
       <section className="playground">

@@ -31,6 +31,10 @@ export interface GatewayConfig {
   readonly ledgerPath: string;
   readonly budgetUsd?: number;
   readonly redactionRules?: readonly CustomRedactionRule[];
+  readonly apiKeys?: readonly string[];
+  readonly rateLimitPerMin?: number;
+  readonly maxRetries?: number;
+  readonly retryBaseMs?: number;
 }
 
 export interface AuditEvent {
@@ -68,6 +72,22 @@ export function createGateway(config: GatewayConfig) {
     custom: 0,
   };
   const recentEvents: AuditEvent[] = [];
+  const rateBuckets = new Map<string, number[]>();
+  const checkRateLimit = (clientKey: string): { allowed: boolean; retryAfterSec: number } => {
+    const limit = config.rateLimitPerMin;
+    if (!limit || limit <= 0) return { allowed: true, retryAfterSec: 0 };
+    const now = Date.now();
+    const windowStart = now - 60_000;
+    const hits = (rateBuckets.get(clientKey) ?? []).filter((t) => t > windowStart);
+    if (hits.length >= limit) {
+      const oldest = hits[0]!;
+      rateBuckets.set(clientKey, hits);
+      return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((oldest + 60_000 - now) / 1000)) };
+    }
+    hits.push(now);
+    rateBuckets.set(clientKey, hits);
+    return { allowed: true, retryAfterSec: 0 };
+  };
   const recordAudit = (route: string, scrubber: Scrubber): void => {
     const items = scrubber.redactions;
     if (items.length === 0) return;
@@ -119,6 +139,23 @@ export function createGateway(config: GatewayConfig) {
         !['/v1/responses', '/v1/chat/completions', '/v1/messages'].includes(url.pathname)
       )
         return json(res, 404, { error: 'not_found' });
+      if (config.apiKeys && config.apiKeys.length > 0) {
+        const auth = req.headers.authorization ?? '';
+        const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+        if (!token || !config.apiKeys.includes(token)) {
+          return json(res, 401, { error: 'unauthorized' });
+        }
+      }
+      const clientKey = req.headers.authorization ?? req.socket.remoteAddress ?? 'local';
+      const rl = checkRateLimit(clientKey);
+      if (!rl.allowed) {
+        res.writeHead(429, {
+          'content-type': 'application/json; charset=utf-8',
+          'retry-after': String(rl.retryAfterSec),
+        });
+        res.end(JSON.stringify({ error: 'rate_limited', retryAfterSec: rl.retryAfterSec }));
+        return;
+      }
       const input = await body(req);
       const source: Protocol = url.pathname.endsWith('/messages')
         ? 'anthropic'
@@ -143,17 +180,42 @@ export function createGateway(config: GatewayConfig) {
           ...canonical,
           model: route.model ?? canonical.model,
         });
-        const start = Date.now();
-        const upstream = await fetch(route.url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(req.headers.authorization ? { authorization: req.headers.authorization } : {}),
-          },
-          body: JSON.stringify(outgoing),
-          signal: AbortSignal.timeout(120_000),
-        });
-        balancer.report(route.id, upstream.status, Date.now() - start);
+        const maxRetries = Math.max(0, config.maxRetries ?? 0);
+        const retryBaseMs = Math.max(1, config.retryBaseMs ?? 10);
+        let upstream: Response | undefined;
+        let lastErr: unknown;
+        for (let attempt = 0; attempt <= maxRetries; attempt++) {
+          const start = Date.now();
+          try {
+            const resp = await fetch(route.url, {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                ...(req.headers.authorization ? { authorization: req.headers.authorization } : {}),
+              },
+              body: JSON.stringify(outgoing),
+              signal: AbortSignal.timeout(120_000),
+            });
+            balancer.report(route.id, resp.status, Date.now() - start);
+            upstream = resp;
+            if ((resp.status === 429 || resp.status >= 500) && attempt < maxRetries) {
+              await new Promise((r) => setTimeout(r, retryBaseMs * 2 ** attempt));
+              continue;
+            }
+            break;
+          } catch (err) {
+            lastErr = err;
+            balancer.report(route.id, 502, Date.now() - start);
+            if (attempt < maxRetries) {
+              await new Promise((r) => setTimeout(r, retryBaseMs * 2 ** attempt));
+              continue;
+            }
+          }
+        }
+        if (!upstream) {
+          if (attempted.length >= config.routes.length) throw lastErr ?? new Error('upstream_failed');
+          continue;
+        }
         last = upstream;
         selectedRoute = route.id;
         selectedProtocol = route.protocol;
