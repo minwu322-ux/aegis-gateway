@@ -1,9 +1,11 @@
-# AegisGateway
+﻿# AegisGateway
 
 ![CI](https://github.com/minwu322-ux/aegis-gateway/actions/workflows/ci.yml/badge.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
-Local-first, zero-probe AI privacy firewall and multi-protocol LLM proxy (`OpenAI Responses` ↔ `OpenAI Chat` ↔ `Anthropic Messages`) with reversible PII scrubbing, real incremental SSE streaming, token/cost accounting, and Prometheus observability.
+![Preview](docs/preview.png)
+
+Local-first, zero-probe AI privacy firewall and multi-protocol LLM proxy (`OpenAI Responses` 鈫?`OpenAI Chat` 鈫?`Anthropic Messages`) with reversible PII scrubbing, real incremental SSE streaming, token/cost accounting, and Prometheus observability.
 
 ## Features
 

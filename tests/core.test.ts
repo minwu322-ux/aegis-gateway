@@ -535,3 +535,26 @@ describe('Prometheus /metrics, static UI chroot, and CLI', () => {
     }
   });
 });
+
+  it('sets security headers and uptimeSec on /api/health', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-hdr-'));
+    const gateway = createGateway({
+      routes: [{ id: 'r1', url: 'http://127.0.0.1:9999', protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing address');
+      const res = await fetch('http://127.0.0.1:' + addr.port + '/api/health');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('x-frame-options')).toBe('DENY');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      const body = (await res.json()) as { status: string; uptimeSec: number };
+      expect(body.status).toBe('ok');
+      expect(body.uptimeSec).toBeGreaterThanOrEqual(0);
+    } finally {
+      await gateway.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });

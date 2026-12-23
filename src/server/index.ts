@@ -57,7 +57,12 @@ export interface AuditEvent {
 }
 
 function json(res: ServerResponse, status: number, value: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'cache-control': 'no-store',
+  });
   res.end(JSON.stringify(value));
 }
 
@@ -75,6 +80,7 @@ export function createGateway(config: GatewayConfig) {
   });
   let totalRedactions = 0;
   let totalRequests = 0;
+  const startedAt = Date.now();
   const totalTokens = { input: 0, output: 0, cached: 0, reasoning: 0 };
   const byKind: Record<SensitiveKind, number> = {
     email: 0,
@@ -124,7 +130,11 @@ export function createGateway(config: GatewayConfig) {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost');
       if (req.method === 'GET' && url.pathname === '/api/health')
-        return json(res, 200, { status: 'ok', routes: config.routes.length });
+        return json(res, 200, {
+          status: 'ok',
+          routes: config.routes.length,
+          uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        });
       if (req.method === 'GET' && url.pathname === '/api/routes')
         return json(res, 200, balancer.snapshot());
       if (req.method === 'GET' && url.pathname === '/api/ledger')

@@ -1,7 +1,27 @@
 {
   "routes": [
-    { "id": "local-model", "url": "http://127.0.0.1:11434/v1/chat/completions", "protocol": "openai-chat" }
+    {
+      "id": "primary-openai",
+      "url": "https://api.openai.com/v1/chat/completions",
+      "protocol": "openai-chat",
+      "model": "gpt-4o-mini"
+    },
+    {
+      "id": "backup-anthropic",
+      "url": "https://api.anthropic.com/v1/messages",
+      "protocol": "anthropic",
+      "model": "claude-sonnet-4-5"
+    }
   ],
   "ledgerPath": "./data/ledger.jsonl",
-  "budgetUsd": 10
+  "budgetUsd": 25.0,
+  "rateLimitPerMin": 60,
+  "maxRetries": 2,
+  "retryBaseMs": 200,
+  "redactionRules": [
+    {
+      "name": "internal-ticket",
+      "pattern": "PROJ-[0-9]{4,}"
+    }
+  ]
 }
