@@ -6,47 +6,205 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
-import { Ledger, exportLedgerCsv, exportLedgerJsonl, type LedgerEntry } from '../src/ledger/ledger.js';
+import {
+  Ledger,
+  exportLedgerCsv,
+  exportLedgerJsonl,
+  type LedgerEntry,
+} from '../src/ledger/ledger.js';
 import { createGateway } from '../src/server/index.js';
 
 describe('privacy scrubber', () => {
-  it('redacts and rehydrates email, IP, paths and API keys', () => { const s = new Scrubber('test'); const source = 'a@example.com 192.168.1.7 /home/alex/doc sk-abcdefghijklmnop'; const safe = s.redact(source); expect(safe).not.toContain('a@example.com'); expect(s.restore(safe)).toBe(source); expect(s.redactions.length).toBe(4); });
-  it('redacts JWT tokens', () => { const s = new Scrubber('jwt'); expect(s.redact('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePart123')).toContain('AEGIS_'); });
-  it('retains arbitrary split boundaries', () => { const s = new Scrubber('chunks'); const source = 'Email user@example.com and key sk-abcdefghijklmnop'; let result = ''; for (const char of source) result += s.push(char); result += s.flush(); expect(s.restore(result)).toBe(source); });
-  it('separates deterministic session tokens', () => { expect(new Scrubber('a').redact('x@y.com')).not.toBe(new Scrubber('b').redact('x@y.com')); });
-  it('redacts and restores custom expressions', () => { const s = new Scrubber('custom', [{ pattern: 'acct-[0-9]{4}', replacement: 'masked:$0' }]); const out = s.redact('acct-1234'); expect(out).not.toContain('acct-1234'); expect(s.restore(out)).toBe('masked:acct-1234'); });
-  it('rejects malformed custom expressions and flags', () => { expect(() => new Scrubber('x', [{ pattern: '(' }])).toThrow(); expect(() => new Scrubber('x', [{ pattern: 'x', flags: 'gg' }])).toThrow(); });
-  it.each(Array.from({ length: 50 }, (_, i) => i))('redacts UTF-8-sensitive content across deterministic fragments %i', (seed) => { const source = `🚀 user${seed}@example.org key sk-abcdefghijklmnop`; const s = new Scrubber(`f${seed}`); let output = ''; for (const char of source) output += s.push(char); output += s.flush(); expect(s.restore(output)).toBe(source); expect(output).not.toContain(`user${seed}@example.org`); });
-  it.each(Array.from({ length: 72 }, (_, i) => i))('does not alter ordinary deterministic text %i', (i) => { const value = `plain text case ${i} with no private values`; expect(new Scrubber(`t${i}`).redact(value)).toBe(value); });
+  it('redacts and rehydrates email, IP, paths and API keys', () => {
+    const s = new Scrubber('test');
+    const source = 'a@example.com 192.168.1.7 /home/alex/doc sk-abcdefghijklmnop';
+    const safe = s.redact(source);
+    expect(safe).not.toContain('a@example.com');
+    expect(s.restore(safe)).toBe(source);
+    expect(s.redactions.length).toBe(4);
+  });
+  it('redacts JWT tokens', () => {
+    const s = new Scrubber('jwt');
+    expect(s.redact('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePart123')).toContain(
+      'AEGIS_',
+    );
+  });
+  it('retains arbitrary split boundaries', () => {
+    const s = new Scrubber('chunks');
+    const source = 'Email user@example.com and key sk-abcdefghijklmnop';
+    let result = '';
+    for (const char of source) result += s.push(char);
+    result += s.flush();
+    expect(s.restore(result)).toBe(source);
+  });
+  it('separates deterministic session tokens', () => {
+    expect(new Scrubber('a').redact('x@y.com')).not.toBe(new Scrubber('b').redact('x@y.com'));
+  });
+  it('redacts and restores custom expressions', () => {
+    const s = new Scrubber('custom', [{ pattern: 'acct-[0-9]{4}', replacement: 'masked:$0' }]);
+    const out = s.redact('acct-1234');
+    expect(out).not.toContain('acct-1234');
+    expect(s.restore(out)).toBe('masked:acct-1234');
+  });
+  it('rejects malformed custom expressions and flags', () => {
+    expect(() => new Scrubber('x', [{ pattern: '(' }])).toThrow();
+    expect(() => new Scrubber('x', [{ pattern: 'x', flags: 'gg' }])).toThrow();
+  });
+  it.each(Array.from({ length: 50 }, (_, i) => i))(
+    'redacts UTF-8-sensitive content across deterministic fragments %i',
+    (seed) => {
+      const source = `🚀 user${seed}@example.org key sk-abcdefghijklmnop`;
+      const s = new Scrubber(`f${seed}`);
+      let output = '';
+      for (const char of source) output += s.push(char);
+      output += s.flush();
+      expect(s.restore(output)).toBe(source);
+      expect(output).not.toContain(`user${seed}@example.org`);
+    },
+  );
+  it.each(Array.from({ length: 72 }, (_, i) => i))(
+    'does not alter ordinary deterministic text %i',
+    (i) => {
+      const value = `plain text case ${i} with no private values`;
+      expect(new Scrubber(`t${i}`).redact(value)).toBe(value);
+    },
+  );
 });
 
 describe('passive balancer', () => {
-  it('balances routes without probes and updates EWMA from reports', () => { const b = new PassiveBalancer(['a', 'b'], { alpha: .5 }); const first = b.choose(); expect(first).toBeDefined(); b.report(first!, 200, 100); expect(b.snapshot().find((s) => s.id === first)?.ewmaMs).toBe(100); });
-  it('opens circuit after configured failures', () => { const b = new PassiveBalancer(['a', 'b'], { failureThreshold: 1, cooldownMs: 1000 }); b.report('a', 429, 10); expect(b.choose()).toBe('b'); });
-  it('excludes unavailable routes', () => { expect(new PassiveBalancer(['x']).choose(['x'])).toBeUndefined(); });
-  it('rejects duplicate and empty routes', () => { expect(() => new PassiveBalancer([])).toThrow(); expect(() => new PassiveBalancer(['a', 'a'])).toThrow(); });
+  it('balances routes without probes and updates EWMA from reports', () => {
+    const b = new PassiveBalancer(['a', 'b'], { alpha: 0.5 });
+    const first = b.choose();
+    expect(first).toBeDefined();
+    b.report(first!, 200, 100);
+    expect(b.snapshot().find((s) => s.id === first)?.ewmaMs).toBe(100);
+  });
+  it('opens circuit after configured failures', () => {
+    const b = new PassiveBalancer(['a', 'b'], { failureThreshold: 1, cooldownMs: 1000 });
+    b.report('a', 429, 10);
+    expect(b.choose()).toBe('b');
+  });
+  it('excludes unavailable routes', () => {
+    expect(new PassiveBalancer(['x']).choose(['x'])).toBeUndefined();
+  });
+  it('rejects duplicate and empty routes', () => {
+    expect(() => new PassiveBalancer([])).toThrow();
+    expect(() => new PassiveBalancer(['a', 'a'])).toThrow();
+  });
 });
 
 describe('ledger exports', () => {
-  const row: LedgerEntry = { id: '1', at: 'now', route: 'relay,"one"', inputTokens: 2, outputTokens: 3, cachedTokens: 0, reasoningTokens: 0, usd: 0.1 };
-  it('serializes JSONL as independently parseable records', () => { expect(exportLedgerJsonl([row]).trim().split('\\n').map((line) => JSON.parse(line))).toEqual([row]); });
-  it('quotes CSV delimiters and uses stable columns', () => { const csv = exportLedgerCsv([row]); expect(csv.startsWith('id,at,route,inputTokens')).toBe(true); expect(csv).toContain('"relay,""one"""'); });
-  it('exports an empty CSV header', () => { expect(exportLedgerCsv([])).toContain('id,at,route'); });
-  it('records and reloads entries', async () => { const dir = await mkdtemp(join(tmpdir(), 'aegis-')); try { const ledger = new Ledger({ path: join(dir, 'ledger.jsonl') }); await ledger.record({ route: 'r', inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, usd: 0 }); const loaded = new Ledger({ path: join(dir, 'ledger.jsonl') }); await loaded.load(); expect(loaded.list()).toHaveLength(1); } finally { await rm(dir, { recursive: true, force: true }); } });
+  const row: LedgerEntry = {
+    id: '1',
+    at: 'now',
+    route: 'relay,"one"',
+    inputTokens: 2,
+    outputTokens: 3,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    usd: 0.1,
+  };
+  it('serializes JSONL as independently parseable records', () => {
+    expect(
+      exportLedgerJsonl([row])
+        .trim()
+        .split('\\n')
+        .map((line) => JSON.parse(line)),
+    ).toEqual([row]);
+  });
+  it('quotes CSV delimiters and uses stable columns', () => {
+    const csv = exportLedgerCsv([row]);
+    expect(csv.startsWith('id,at,route,inputTokens')).toBe(true);
+    expect(csv).toContain('"relay,""one"""');
+  });
+  it('exports an empty CSV header', () => {
+    expect(exportLedgerCsv([])).toContain('id,at,route');
+  });
+  it('records and reloads entries', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-'));
+    try {
+      const ledger = new Ledger({ path: join(dir, 'ledger.jsonl') });
+      await ledger.record({
+        route: 'r',
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        reasoningTokens: 0,
+        usd: 0,
+      });
+      const loaded = new Ledger({ path: join(dir, 'ledger.jsonl') });
+      await loaded.load();
+      expect(loaded.list()).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('gateway failover and export', () => {
-  async function listen(server: Server): Promise<number> { await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve)); const address = server.address(); if (!address || typeof address === 'string') throw new Error('missing address'); return address.port; }
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    return address.port;
+  }
   it.each([429, 503])('fails over after provider status %i', async (failure) => {
-    const dir = await mkdtemp(join(tmpdir(), 'aegis-gateway-')); let calls = 0;
-    const provider = createServer((_req, res) => { calls++; if (calls === 1) { res.writeHead(failure); res.end('unavailable'); } else { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] })); } });
-    const providerPort = await listen(provider); const gateway = createGateway({ routes: [{ id: 'a', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' }, { id: 'b', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' }], ledgerPath: join(dir, 'ledger.jsonl') });
-    try { await gateway.listen(0); const address = gateway.server.address(); if (!address || typeof address === 'string') throw new Error('missing gateway address'); const response = await fetch('http://127.0.0.1:' + address.port + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hello' }] }) }); expect(response.status).toBe(200); expect(calls).toBe(2); } finally { await gateway.close(); await new Promise<void>((resolve, reject) => provider.close((error) => error ? reject(error) : resolve())); await rm(dir, { recursive: true, force: true }); }
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-gateway-'));
+    let calls = 0;
+    const provider = createServer((_req, res) => {
+      calls++;
+      if (calls === 1) {
+        res.writeHead(failure);
+        res.end('unavailable');
+      } else {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }));
+      }
+    });
+    const providerPort = await listen(provider);
+    const gateway = createGateway({
+      routes: [
+        { id: 'a', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' },
+        { id: 'b', url: 'http://127.0.0.1:' + providerPort, protocol: 'openai-chat' },
+      ],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+    });
+    try {
+      await gateway.listen(0);
+      const address = gateway.server.address();
+      if (!address || typeof address === 'string') throw new Error('missing gateway address');
+      const response = await fetch('http://127.0.0.1:' + address.port + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hello' }] }),
+      });
+      expect(response.status).toBe(200);
+      expect(calls).toBe(2);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) =>
+        provider.close((error) => (error ? reject(error) : resolve())),
+      );
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
 describe('protocol translation', () => {
-  it('converts chat messages into canonical request and responses payload', () => { const c = fromProtocol('openai-chat', { model: 'm', messages: [{ role: 'user', content: 'hello' }], stream: true }); expect(toProtocol('openai-responses', c).input).toEqual([{ role: 'user', content: 'hello' }]); });
-  it('moves Anthropic system prompt to canonical messages', () => { expect(fromProtocol('anthropic', { model: 'm', system: 'safe', messages: [] }).messages[0]).toEqual({ role: 'system', content: 'safe' }); });
-  it('keeps non-object input safe', () => { expect(fromProtocol('openai-chat', null).messages).toEqual([]); });
+  it('converts chat messages into canonical request and responses payload', () => {
+    const c = fromProtocol('openai-chat', {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hello' }],
+      stream: true,
+    });
+    expect(toProtocol('openai-responses', c).input).toEqual([{ role: 'user', content: 'hello' }]);
+  });
+  it('moves Anthropic system prompt to canonical messages', () => {
+    expect(
+      fromProtocol('anthropic', { model: 'm', system: 'safe', messages: [] }).messages[0],
+    ).toEqual({ role: 'system', content: 'safe' });
+  });
+  it('keeps non-object input safe', () => {
+    expect(fromProtocol('openai-chat', null).messages).toEqual([]);
+  });
 });
