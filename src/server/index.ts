@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { extname, resolve, sep } from 'node:path';
 import {
   Scrubber,
   type CustomRedactionRule,
@@ -35,7 +36,18 @@ export interface GatewayConfig {
   readonly rateLimitPerMin?: number;
   readonly maxRetries?: number;
   readonly retryBaseMs?: number;
+  readonly uiDir?: string;
 }
+
+const MIME: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.png': 'image/png',
+};
 
 export interface AuditEvent {
   readonly at: string;
@@ -62,6 +74,8 @@ export function createGateway(config: GatewayConfig) {
     ...(config.budgetUsd === undefined ? {} : { budgetUsd: config.budgetUsd }),
   });
   let totalRedactions = 0;
+  let totalRequests = 0;
+  const totalTokens = { input: 0, output: 0, cached: 0, reasoning: 0 };
   const byKind: Record<SensitiveKind, number> = {
     email: 0,
     ipv4: 0,
@@ -122,6 +136,74 @@ export function createGateway(config: GatewayConfig) {
           events: [...recentEvents],
           mode: 'local',
         });
+      if (req.method === 'GET' && url.pathname === '/metrics') {
+        const lines: string[] = [
+          '# HELP aegis_requests_total Total proxied LLM requests.',
+          '# TYPE aegis_requests_total counter',
+          `aegis_requests_total ${totalRequests}`,
+          '# HELP aegis_redactions_total Total redacted sensitive values.',
+          '# TYPE aegis_redactions_total counter',
+          `aegis_redactions_total ${totalRedactions}`,
+          '# HELP aegis_redactions_by_kind_total Redactions partitioned by kind.',
+          '# TYPE aegis_redactions_by_kind_total counter',
+          ...Object.entries(byKind).map(
+            ([k, v]) => `aegis_redactions_by_kind_total{kind="${k}"} ${v}`,
+          ),
+          '# HELP aegis_tokens_total Total observed LLM tokens.',
+          '# TYPE aegis_tokens_total counter',
+          `aegis_tokens_total{type="input"} ${totalTokens.input}`,
+          `aegis_tokens_total{type="output"} ${totalTokens.output}`,
+          `aegis_tokens_total{type="cached"} ${totalTokens.cached}`,
+          `aegis_tokens_total{type="reasoning"} ${totalTokens.reasoning}`,
+          '# HELP aegis_spend_usd_total Cumulative estimated spend in USD.',
+          '# TYPE aegis_spend_usd_total gauge',
+          `aegis_spend_usd_total ${ledger.totalUsd().toFixed(8)}`,
+          '# HELP aegis_route_ewma_ms Observed EWMA latency per route.',
+          '# TYPE aegis_route_ewma_ms gauge',
+          ...balancer.snapshot().map((s) => `aegis_route_ewma_ms{route="${s.id}"} ${s.ewmaMs.toFixed(2)}`),
+        ];
+        res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+        res.end(lines.join('\n') + '\n');
+        return;
+      }
+      if (
+        config.uiDir &&
+        req.method === 'GET' &&
+        !url.pathname.startsWith('/api/') &&
+        !url.pathname.startsWith('/v1/')
+      ) {
+        const rootDir = resolve(config.uiDir);
+        const rawPath = (req.url ?? '/').split('?')[0] ?? '/';
+        let decodedPath = '';
+        try {
+          decodedPath = decodeURIComponent(rawPath);
+        } catch {
+          return json(res, 400, { error: 'bad_path' });
+        }
+        if (
+          rawPath.toLowerCase().includes('%2e%2e') ||
+          decodedPath.toLowerCase().includes('%2e%2e') ||
+          decodedPath.includes('\0') ||
+          decodedPath.includes('\\') ||
+          decodedPath.includes('..')
+        ) {
+          return json(res, 403, { error: 'forbidden' });
+        }
+        const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+        const full = resolve(rootDir, rel);
+        if (full !== rootDir && !full.startsWith(rootDir + sep)) {
+          return json(res, 403, { error: 'forbidden' });
+        }
+        try {
+          const data = await readFile(full);
+          const mime = MIME[extname(full).toLowerCase()] ?? 'application/octet-stream';
+          res.writeHead(200, { 'content-type': mime });
+          res.end(data);
+          return;
+        } catch {
+          return json(res, 404, { error: 'not_found' });
+        }
+      }
       if (req.method === 'GET' && url.pathname === '/api/export') {
         const format = url.searchParams.get('format') ?? 'jsonl';
         if (format !== 'jsonl' && format !== 'csv')
@@ -224,6 +306,7 @@ export function createGateway(config: GatewayConfig) {
       }
       if (!last) return json(res, 503, { error: 'no_routes_available' });
       recordAudit(selectedRoute, scrubber);
+      totalRequests++;
       const contentType = last.headers.get('content-type') ?? 'application/json';
       let usage: UsageMetrics = {
         inputTokens: 0,
@@ -321,6 +404,10 @@ export function createGateway(config: GatewayConfig) {
         }
         const tail = scrubber.flushRestore();
         if (tail) res.write(formatSourceDelta(tail));
+        totalTokens.input += usage.inputTokens;
+        totalTokens.output += usage.outputTokens;
+        totalTokens.cached += usage.cachedTokens;
+        totalTokens.reasoning += usage.reasoningTokens;
         await ledger.record({
           route: selectedRoute,
           ...usage,
@@ -343,6 +430,10 @@ export function createGateway(config: GatewayConfig) {
         typeof payload === 'object' && payload !== null
           ? translateResponse(selectedProtocol, source, payload)
           : payload;
+      totalTokens.input += usage.inputTokens;
+      totalTokens.output += usage.outputTokens;
+      totalTokens.cached += usage.cachedTokens;
+      totalTokens.reasoning += usage.reasoningTokens;
       await ledger.record({
         route: selectedRoute,
         ...usage,

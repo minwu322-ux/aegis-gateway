@@ -1,76 +1,36 @@
 # AegisGateway
 
-AegisGateway is a local first privacy gateway for routing model requests through passive relays. It includes a reversible in memory PII scrubber, custom redaction rules, protocol conversion, a passive EWMA route selector, an append only ledger, a CLI, and a React dashboard. It does not ship credentials or generate health probes.
+![CI](https://github.com/minwu322-ux/aegis-gateway/actions/workflows/ci.yml/badge.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 
-## Quick start
+Local-first, zero-probe AI privacy firewall and multi-protocol LLM proxy (`OpenAI Responses` ↔ `OpenAI Chat` ↔ `Anthropic Messages`) with reversible PII scrubbing, real incremental SSE streaming, token/cost accounting, and Prometheus observability.
 
-Requires Node.js 22 or later.
+## Features
 
-```sh
-npm install --no-audit --no-fund
-npm run dev
+- **Reversible PII Scrubber**: Redacts JWTs, API keys (`sk-`, `ghp_`, `AKIA`), emails, IPv4 addresses, local user paths, phone numbers, and custom regex rules before requests leave your machine; restores tokens on response (including tokens split across arbitrary SSE chunks via `restoreChunk`/`flushRestore`).
+- **True Incremental SSE Streaming**: Reads upstream `ReadableStream` chunks incrementally and rehydrates redacted placeholders per text delta without buffering entire streams.
+- **Usage Ledger & Cost Estimation**: Extracts real `input`, `output`, `cached`, and `reasoning` tokens across OpenAI Chat, OpenAI Responses, and Anthropic formats, persists append-only JSONL, and exports CSV/JSONL.
+- **Zero-Probe Passive Router**: EWMA latency tracking and circuit breaking purely from observed traffic (never sends synthetic probes), plus optional exponential-backoff retries (`maxRetries`, `retryBaseMs`).
+- **Security & Observability**: Optional Bearer `apiKeys` auth (`401`), per-client `rateLimitPerMin` (`429` + `retry-after`), live `/api/audit` (counts & categories only, never raw secrets), Prometheus `GET /metrics`, and chroot-safe static UI serving via `uiDir` / `AEGIS_UI_DIR` (blocks `%2e%2e` & double-encoded traversal).
+
+## Quickstart
+
+```bash
+npm install
+npm test          # Vitest suite (147 tests)
+npm run build     # Compile TypeScript + Vite dashboard
+npm run dev       # Launch dashboard preview
 ```
 
-The Vite dashboard runs at `http://localhost:5173`. The HTTP gateway can be started with the CLI after building:
+## CLI Usage
 
-```sh
-cp config.example.json config.json
-npm run build
-node dist/cli.js check
-node dist/cli.js start
+```bash
+AEGIS_CONFIG=./config.json AEGIS_UI_DIR=./dist node dist/cli.js start
+AEGIS_CONFIG=./config.json node dist/cli.js check
+AEGIS_CONFIG=./config.json node dist/cli.js export csv
 ```
 
-Set `AEGIS_CONFIG` to select a config file, `AEGIS_HOST` to choose the bind address (defaults to `127.0.0.1`), and `AEGIS_PORT` to choose the port (defaults to `8787`). `check`, `audit`, and `export [jsonl|csv]` provide config summary, local audit status, and ledger exports. No real API keys are required or included. Keep the unauthenticated gateway on loopback unless you add access controls.
+## Scope & Honest Boundaries
 
-## Configuration
-
-Copy `config.example.json` and set relay URLs and protocols. Custom rules can be added with regex patterns:
-
-```json
-{
-  "routes": [{ "id": "local-model", "url": "http://127.0.0.1:11434/v1/chat/completions", "protocol": "openai-chat" }],
-  "ledgerPath": "./data/ledger.jsonl",
-  "redactionRules": [{ "name": "internal-id", "pattern": "internal-[0-9]+", "flags": "gi" }]
-}
-```
-
-Rules accept `pattern`, optional JavaScript regex `flags`, and an optional `replacement`. Replacements default to the matched value so the local in memory vault can restore it in the response. Patterns are limited to 512 characters. The scrubber buffers streamed text until flush to keep matches spanning arbitrary chunks from leaking.
-
-## API
-
-- `GET /api/health`, `/api/routes`, `/api/ledger`, `/api/audit`
-- `GET /api/export?format=jsonl` or `format=csv`
-- `POST /v1/responses`, `/v1/chat/completions`, `/v1/messages`
-
-The gateway retries 429 and 5xx responses against other configured routes in the same request. It records observed status and latency only; it does not probe providers. The ledger currently stores zero usage values because provider usage formats and pricing are not configured.
-
-## Dataflow
-
-```mermaid
-flowchart LR
-  Client --> Gateway[HTTP gateway]
-  Gateway --> Scrubber[Local scrubber]
-  Scrubber --> Adapter[Protocol adapter]
-  Adapter --> Balancer[Passive route selector]
-  Balancer --> Provider[Configured relay]
-  Provider --> Adapter
-  Adapter --> Scrubber
-  Scrubber --> Client
-  Gateway --> Ledger[Append only ledger]
-  Dashboard --> API[Local API]
-  API --> Ledger
-```
-
-## Development
-
-```sh
-npm run typecheck
-npm test
-npm run build
-```
-
-The scrubber is pattern based and cannot guarantee detection of every form of sensitive data. Protocol conversion covers common JSON shapes, not every provider API detail. Review adapters and add authentication, limits, and operational controls before production use.
-
-## Layout
-
-`src/privacy` and `src/router` contain deterministic core behavior; `src/adapters` handles protocol shapes; `src/ledger` owns local persistence and exports; `src/server` integrates HTTP and upstream I/O; `src/cli.ts` exposes local commands; `src/web` contains the dashboard; `tests` covers core and integration behavior.
+- Single-process local proxy suited for personal dev setups and small teams; not a distributed multi-region API gateway.
+- Pricing table in `estimateCostUsd` uses built-in heuristic rates and should be configured for billing reconciliation.

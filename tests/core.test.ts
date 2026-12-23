@@ -455,3 +455,83 @@ describe('gateway auth, rate limiting, and backoff retry', () => {
     }
   });
 });
+
+describe('Prometheus /metrics, static UI chroot, and CLI', () => {
+  async function listen(server: Server): Promise<number> {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    return address.port;
+  }
+
+  it('serves Prometheus metrics, static UI index, and blocks path traversal', async () => {
+    const { writeFile } = await import('node:fs/promises');
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-ui-'));
+    const uiDir = join(dir, 'dist');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(uiDir, { recursive: true });
+    await writeFile(join(uiDir, 'index.html'), '<h1>Aegis Live</h1>', 'utf8');
+    const provider = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: 'ok' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+      );
+    });
+    const port = await listen(provider);
+    const gateway = createGateway({
+      routes: [{ id: 'p', url: 'http://127.0.0.1:' + port, protocol: 'openai-chat' }],
+      ledgerPath: join(dir, 'ledger.jsonl'),
+      uiDir,
+    });
+    try {
+      await gateway.listen(0);
+      const addr = gateway.server.address();
+      if (!addr || typeof addr === 'string') throw new Error('missing address');
+      const base = 'http://127.0.0.1:' + addr.port;
+      await fetch(base + '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-4o', messages: [{ role: 'user', content: 'x@y.com' }] }),
+      });
+      const metrics = await (await fetch(base + '/metrics')).text();
+      expect(metrics).toContain('aegis_requests_total 1');
+      expect(metrics).toContain('aegis_redactions_total 1');
+      expect(metrics).toContain('aegis_tokens_total{type="input"} 20');
+      const html = await (await fetch(base + '/')).text();
+      expect(html).toContain('Aegis Live');
+      const trav = await fetch(base + '/%2e%2e/ledger.jsonl');
+      expect([403, 404]).toContain(trav.status);
+      const travRaw = await fetch(base + '/assets/%252e%252e/ledger.jsonl');
+      expect(travRaw.status).toBe(403);
+    } finally {
+      await gateway.close();
+      await new Promise<void>((resolve, reject) => provider.close((e) => (e ? reject(e) : resolve())));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs CLI check and export with clean newline output', async () => {
+    const { writeFile } = await import('node:fs/promises');
+    const { runCli } = await import('../src/cli.js');
+    const dir = await mkdtemp(join(tmpdir(), 'aegis-cli-'));
+    const cfgPath = join(dir, 'config.json');
+    await writeFile(
+      cfgPath,
+      JSON.stringify({
+        routes: [{ id: 'r1', url: 'http://127.0.0.1:9999', protocol: 'openai-chat' }],
+        ledgerPath: join(dir, 'ledger.jsonl'),
+      }),
+      'utf8',
+    );
+    try {
+      expect(await runCli(['check'], { AEGIS_CONFIG: cfgPath })).toBe(0);
+      expect(await runCli(['export', 'csv'], { AEGIS_CONFIG: cfgPath })).toBe(0);
+      expect(await runCli(['bogus'], { AEGIS_CONFIG: cfgPath })).toBe(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

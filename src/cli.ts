@@ -11,7 +11,7 @@ export async function runCli(
 ): Promise<number> {
   const command = args[0];
   if (!command || !['start', 'check', 'audit', 'export'].includes(command)) {
-    process.stderr.write(`${usage()}\\n`);
+    process.stderr.write(`${usage()}\n`);
     return 2;
   }
   const configPath = env.AEGIS_CONFIG ?? './config.json';
@@ -20,7 +20,7 @@ export async function runCli(
     if (command === 'check') {
       process.stdout.write(
         JSON.stringify({ ok: true, routes: config.routes.length, ledgerPath: config.ledgerPath }) +
-          '\\n',
+          '\n',
       );
       return 0;
     }
@@ -31,7 +31,7 @@ export async function runCli(
           mode: 'local',
           configuredRoutes: config.routes.length,
           redactionsInProcess: scrubber.redactions.length,
-        }) + '\\n',
+        }) + '\n',
       );
       return 0;
     }
@@ -40,22 +40,25 @@ export async function runCli(
     if (command === 'export') {
       const format = args[1] ?? 'jsonl';
       if (format !== 'jsonl' && format !== 'csv') {
-        process.stderr.write('Export format must be jsonl or csv\\n');
+        process.stderr.write('Export format must be jsonl or csv\n');
         return 2;
       }
       process.stdout.write(format === 'csv' ? ledger.exportCsv() : ledger.exportJsonl());
       return 0;
     }
-    const gateway = createGateway(config);
+    const gateway = createGateway({
+      ...config,
+      ...(env.AEGIS_UI_DIR ? { uiDir: env.AEGIS_UI_DIR } : {}),
+    });
     const port = Number(env.AEGIS_PORT ?? '8787');
     if (!Number.isInteger(port) || port < 0 || port > 65535)
       throw new Error('AEGIS_PORT must be an integer from 0 to 65535');
     await gateway.listen(port, env.AEGIS_HOST ?? '127.0.0.1');
-    process.stdout.write(`AegisGateway listening on ${env.AEGIS_HOST ?? '127.0.0.1'}:${port}\\n`);
+    process.stdout.write(`AegisGateway listening on ${env.AEGIS_HOST ?? '127.0.0.1'}:${port}\n`);
     return 0;
   } catch (error) {
     process.stderr.write(
-      `aegis: ${error instanceof Error ? error.message : 'operation failed'}\\n`,
+      `aegis: ${error instanceof Error ? error.message : 'operation failed'}\n`,
     );
     return 1;
   }
